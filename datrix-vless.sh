@@ -151,6 +151,10 @@ build_config() {
     --argjson clients "$clients_json" '
   {
     log: { loglevel: "warning" },
+    # API на localhost: через него бот добавляет/удаляет людей без перезапуска
+    api: { tag: "api", listen: "127.0.0.1:10085", services: ["HandlerService", "StatsService"] },
+    stats: {},
+    policy: { levels: { "0": { statsUserUplink: true, statsUserDownlink: true } } },
     inbounds: [{
       tag: "vless-reality",
       listen: "0.0.0.0",
