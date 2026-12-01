@@ -134,7 +134,9 @@ check_port_free() {
   if ss -ltnH "sport = :$PORT" 2>/dev/null | grep -q .; then
     local who; who=$(ss -ltnpH "sport = :$PORT" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sed -n 1p)
     [[ "$who" == "xray" ]] && return 0
-    die "Порт $PORT занят ($who). Освободи его или поставь другой: --port 8443"
+    warn "Порт $PORT уже кто-то слушает:"
+    ss -ltnpH "sport = :$PORT" >&2 || true
+    die "Порт $PORT занят (${who:-неизвестный процесс}). Останови его (например: systemctl disable --now ${who:-<сервис>}) или поставь другой порт: --port 8443"
   fi
 }
 
