@@ -20,7 +20,12 @@ set -Eeuo pipefail
 # Любую можно переопределить переменной окружения или флагом install.
 # Запоминаем, что задано явно — при переустановке это важнее сохранённого.
 EXPL_PORT="${PORT:-}"; EXPL_SNI="${SNI:-}"; EXPL_ADDR="${SERVER_ADDR:-}"; EXPL_LOC="${LOCATION:-}"
+EXPL_XPORT="${XHTTP_PORT:-}"
 PORT="${PORT:-443}"
+# Запасной протокол XHTTP + Reality: трафик выглядит как обычные HTTP-запросы к сайту
+# и режется на куски — часто проходит там, где обычное соединение зависает. 0 — выключить.
+XHTTP_PORT="${XHTTP_PORT:-8443}"
+XHTTP_PATH="${XHTTP_PATH:-}"
 # Сайт, под который маскируется трафик (Reality). Должен поддерживать TLS 1.3 + HTTP/2.
 SNI="${SNI:-www.microsoft.com}"
 # Адрес сервера в ссылке (IP или домен). Пусто — определим автоматически.
@@ -88,6 +93,8 @@ LOCATION='$LOCATION'
 PRIVATE_KEY='$PRIVATE_KEY'
 PUBLIC_KEY='$PUBLIC_KEY'
 SHORT_ID='$SHORT_ID'
+XHTTP_PORT='$XHTTP_PORT'
+XHTTP_PATH='$XHTTP_PATH'
 EOF
 }
 
@@ -131,12 +138,13 @@ detect_ip() {
 }
 
 check_port_free() {
-  if ss -ltnH "sport = :$PORT" 2>/dev/null | grep -q .; then
-    local who; who=$(ss -ltnpH "sport = :$PORT" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sed -n 1p)
+  local port="$1" flag="$2"
+  if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+    local who; who=$(ss -ltnpH "sport = :$port" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sed -n 1p)
     [[ "$who" == "xray" ]] && return 0
-    warn "Порт $PORT уже кто-то слушает:"
-    ss -ltnpH "sport = :$PORT" >&2 || true
-    die "Порт $PORT занят (${who:-неизвестный процесс}). Останови его (например: systemctl disable --now ${who:-<сервис>}) или поставь другой порт: --port 8443"
+    warn "Порт $port уже кто-то слушает:"
+    ss -ltnpH "sport = :$port" >&2 || true
+    die "Порт $port занят (${who:-неизвестный процесс}). Останови его (например: systemctl disable --now ${who:-<сервис>}) или поставь другой порт: $flag <порт>"
   fi
 }
 
@@ -148,33 +156,47 @@ build_config() {
     --arg sni "$SNI" \
     --arg priv "$PRIVATE_KEY" \
     --arg sid "$SHORT_ID" \
+    --argjson xport "${XHTTP_PORT:-0}" \
+    --arg xpath "$XHTTP_PATH" \
     --argjson clients "$clients_json" '
+  def reality: {
+    show: false,
+    dest: ($sni + ":443"),
+    xver: 0,
+    serverNames: [ $sni ],
+    privateKey: $priv,
+    shortIds: [ $sid ]
+  };
+  def sniff: { enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true };
+  ($clients | map({id, email})) as $base |
   {
     log: { loglevel: "warning" },
     # API на localhost: через него бот добавляет/удаляет людей без перезапуска
     api: { tag: "api", listen: "127.0.0.1:10085", services: ["HandlerService", "StatsService"] },
     stats: {},
     policy: { levels: { "0": { statsUserUplink: true, statsUserDownlink: true } } },
-    inbounds: [{
+    inbounds: ([{
       tag: "vless-reality",
       listen: "0.0.0.0",
       port: $port,
       protocol: "vless",
-      settings: { clients: $clients, decryption: "none" },
+      settings: { clients: ($base | map(. + {flow: "xtls-rprx-vision"})), decryption: "none" },
+      streamSettings: { network: "tcp", security: "reality", realitySettings: reality },
+      sniffing: sniff
+    }] + (if $xport > 0 then [{
+      tag: "vless-xhttp",
+      listen: "0.0.0.0",
+      port: $xport,
+      protocol: "vless",
+      settings: { clients: $base, decryption: "none" },
       streamSettings: {
-        network: "tcp",
+        network: "xhttp",
         security: "reality",
-        realitySettings: {
-          show: false,
-          dest: ($sni + ":443"),
-          xver: 0,
-          serverNames: [ $sni ],
-          privateKey: $priv,
-          shortIds: [ $sid ]
-        }
+        xhttpSettings: { path: $xpath, mode: "auto" },
+        realitySettings: reality
       },
-      sniffing: { enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true }
-    }],
+      sniffing: sniff
+    }] else [] end)),
     outbounds: [
       { protocol: "freedom",   tag: "direct" },
       { protocol: "blackhole", tag: "block" }
@@ -189,8 +211,9 @@ build_config() {
 }
 
 current_clients() {
-  if [[ -r "$XRAY_CONFIG" ]] && jq -e '.inbounds[0].settings.clients' "$XRAY_CONFIG" >/dev/null 2>&1; then
-    jq -c '.inbounds[0].settings.clients' "$XRAY_CONFIG"
+  local q='[.inbounds[] | select(.tag=="vless-reality") | .settings.clients[]] | map({id, email})'
+  if [[ -r "$XRAY_CONFIG" ]] && jq -e "$q" "$XRAY_CONFIG" >/dev/null 2>&1; then
+    jq -c "$q" "$XRAY_CONFIG"
   else
     echo '[]'
   fi
@@ -226,8 +249,20 @@ EOF
 
 open_firewall() {
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    info "UFW активен — открываю $PORT/tcp"
+    info "UFW активен — открываю нужные порты"
     ufw allow "$PORT/tcp" >/dev/null
+    if (( XHTTP_PORT > 0 )); then ufw allow "$XHTTP_PORT/tcp" >/dev/null; fi
+  fi
+}
+
+# Сайт для маскировки должен отдавать TLS 1.3 и HTTP/2, иначе Reality палится
+check_sni() {
+  local v
+  v=$(curl -sS -o /dev/null --max-time 10 --tlsv1.3 --http2 -w '%{http_version}' "https://$SNI/" 2>/dev/null) || v=''
+  if [[ "$v" == 2 ]]; then
+    info "Маскировка под $SNI: TLS 1.3 + HTTP/2 — подходит"
+  else
+    warn "Сайт $SNI не ответил по TLS 1.3 + HTTP/2 с этого сервера. Лучше выбрать другой: --sni www.apple.com"
   fi
 }
 
@@ -246,6 +281,7 @@ cmd_install() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --port)     PORT="$2"; EXPL_PORT="$2"; shift 2 ;;
+      --xhttp-port) XHTTP_PORT="$2"; EXPL_XPORT="$2"; shift 2 ;;
       --sni)      SNI="$2"; EXPL_SNI="$2"; shift 2 ;;
       --addr)     SERVER_ADDR="$2"; EXPL_ADDR="$2"; shift 2 ;;
       --location) LOCATION="$2"; EXPL_LOC="$2"; shift 2 ;;
@@ -255,6 +291,8 @@ cmd_install() {
     esac
   done
   if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then die "Плохой порт: $PORT"; fi
+  if ! [[ "$XHTTP_PORT" =~ ^[0-9]+$ ]] || (( XHTTP_PORT > 65535 )); then die "Плохой порт XHTTP: $XHTTP_PORT"; fi
+  (( XHTTP_PORT != PORT )) || die "Порты основного и XHTTP должны отличаться"
 
   need_root
   check_os
@@ -271,13 +309,19 @@ cmd_install() {
     [[ -n "$EXPL_SNI"  ]] && SNI="$EXPL_SNI"
     [[ -n "$EXPL_ADDR" ]] && SERVER_ADDR="$EXPL_ADDR"
     [[ -n "$EXPL_LOC"  ]] && LOCATION="$EXPL_LOC"
+    [[ -n "$EXPL_XPORT" ]] && XHTTP_PORT="$EXPL_XPORT"
+    # Установки до появления XHTTP: в state его нет — включаем по умолчанию
+    XHTTP_PORT="${XHTTP_PORT:-8443}"
     reused=1
     info "Найдена прошлая установка — ключи и пользователи сохранены"
   else
     gen_keys
   fi
 
-  check_port_free
+  check_port_free "$PORT" --port
+  if (( XHTTP_PORT > 0 )); then check_port_free "$XHTTP_PORT" --xhttp-port; fi
+  [[ -n "$XHTTP_PATH" ]] || XHTTP_PATH="/$(openssl rand -hex 6)"
+  check_sni
   [[ -n "$SERVER_ADDR" ]] || SERVER_ADDR=$(detect_ip)
   save_state
 
@@ -286,7 +330,7 @@ cmd_install() {
   if [[ "$(jq 'length' <<<"$clients")" -eq 0 ]]; then
     valid_name "$FIRST_CLIENT"
     clients=$(jq -c --arg id "$("$XRAY_BIN" uuid)" --arg n "$FIRST_CLIENT" \
-      '. + [{id: $id, email: $n, flow: "xtls-rprx-vision"}]' <<<"$clients")
+      '. + [{id: $id, email: $n}]' <<<"$clients")
   fi
 
   info "Пишу конфиг и запускаю Xray…"
@@ -299,7 +343,12 @@ cmd_install() {
 
   echo
   info "${C_B}Готово! Сервер: $SERVER_ADDR:$PORT, маскировка под $SNI${C_0}"
-  warn "Если у провайдера есть внешний файрвол (панель управления) — открой там TCP $PORT."
+  if (( XHTTP_PORT > 0 )); then
+    info "Запасной протокол XHTTP: порт $XHTTP_PORT"
+    warn "Если у провайдера есть внешний файрвол (панель управления) — открой там TCP $PORT и $XHTTP_PORT."
+  else
+    warn "Если у провайдера есть внешний файрвол (панель управления) — открой там TCP $PORT."
+  fi
   echo
   local n
   for n in $(jq -r '.[].email' <<<"$clients"); do show_client "$n"; done
@@ -307,26 +356,42 @@ cmd_install() {
 }
 
 # ----------------------------- пользователи ---------------------------------
+# client_link <имя> [tcp|xhttp]
 client_link() {
-  local name="$1" uuid
-  uuid=$(jq -r --arg n "$name" '.inbounds[0].settings.clients[] | select(.email==$n) | .id' "$XRAY_CONFIG")
+  local name="$1" kind="${2:-tcp}" uuid
+  uuid=$(jq -r --arg n "$name" \
+    '[.inbounds[] | select(.tag=="vless-reality") | .settings.clients[] | select(.email==$n) | .id][0] // empty' "$XRAY_CONFIG")
   [[ -n "$uuid" ]] || die "Нет пользователя '$name'"
   local host="$SERVER_ADDR"
   [[ "$host" == *:* ]] && host="[$host]"   # IPv6
-  printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s\n' \
-    "$uuid" "$host" "$PORT" "$SNI" "$PUBLIC_KEY" "$SHORT_ID" "$(urlencode "$LOCATION-$name")"
+  if [[ "$kind" == xhttp ]]; then
+    printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=xhttp&path=%s&mode=auto#%s\n' \
+      "$uuid" "$host" "$XHTTP_PORT" "$SNI" "$PUBLIC_KEY" "$SHORT_ID" "$(urlencode "$XHTTP_PATH")" "$(urlencode "$LOCATION-$name-XHTTP")"
+  else
+    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&headerType=none#%s\n' \
+      "$uuid" "$host" "$PORT" "$SNI" "$PUBLIC_KEY" "$SHORT_ID" "$(urlencode "$LOCATION-$name")"
+  fi
 }
 
 show_client() {
-  local name="$1" link
+  local name="$1" link xlink=''
   link=$(client_link "$name")
+  (( ${XHTTP_PORT:-0} > 0 )) && xlink=$(client_link "$name" xhttp)
   install -d -m 700 "$CLIENTS_DIR"
   printf '%s\n' "$link" >"$CLIENTS_DIR/$name.txt"
+  [[ -z "$xlink" ]] || printf '%s\n' "$xlink" >>"$CLIENTS_DIR/$name.txt"
   qrencode -o "$CLIENTS_DIR/$name.png" -s 8 "$link" 2>/dev/null || true
   echo "${C_B}── Пользователь: $name ──${C_0}"
   qrencode -t ansiutf8 "$link" 2>/dev/null || true
+  echo "Основная ссылка:"
   echo "$link"
-  echo "(сохранено в $CLIENTS_DIR/$name.txt и .png)"
+  if [[ -n "$xlink" ]]; then
+    qrencode -o "$CLIENTS_DIR/$name-xhttp.png" -s 8 "$xlink" 2>/dev/null || true
+    echo
+    echo "Запасная (XHTTP) — если основная зависает. QR: $CLIENTS_DIR/$name-xhttp.png"
+    echo "$xlink"
+  fi
+  echo "(сохранено в $CLIENTS_DIR/$name.txt)"
   echo
 }
 
@@ -337,7 +402,7 @@ cmd_add() {
   local clients; clients=$(current_clients)
   jq -e --arg n "$name" 'any(.[]; .email==$n)' <<<"$clients" >/dev/null && die "'$name' уже есть. Показать: datrix-vless show $name"
   clients=$(jq -c --arg id "$("$XRAY_BIN" uuid)" --arg n "$name" \
-    '. + [{id: $id, email: $n, flow: "xtls-rprx-vision"}]' <<<"$clients")
+    '. + [{id: $id, email: $n}]' <<<"$clients")
   apply_config "$(build_config "$clients")"
   info "Добавлен $name"
   show_client "$name"
@@ -357,13 +422,14 @@ cmd_remove() {
 cmd_list() {
   load_state
   echo "Сервер $LOCATION — $SERVER_ADDR:$PORT (SNI $SNI)"
-  jq -r '.inbounds[0].settings.clients[] | "  • \(.email)"' "$XRAY_CONFIG"
+  (( ${XHTTP_PORT:-0} > 0 )) && echo "Запасной XHTTP: порт $XHTTP_PORT"
+  jq -r '.inbounds[] | select(.tag=="vless-reality") | .settings.clients[] | "  • \(.email)"' "$XRAY_CONFIG"
 }
 
 cmd_show() {
   load_state
   if [[ -n "${1:-}" ]]; then show_client "$1"; return; fi
-  local n; for n in $(jq -r '.inbounds[0].settings.clients[].email' "$XRAY_CONFIG"); do show_client "$n"; done
+  local n; for n in $(jq -r '.inbounds[] | select(.tag=="vless-reality") | .settings.clients[].email' "$XRAY_CONFIG"); do show_client "$n"; done
 }
 
 cmd_status() {

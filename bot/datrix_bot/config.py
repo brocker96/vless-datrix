@@ -47,7 +47,6 @@ class Settings:
     xray_bin: str
     xray_config: Path
     xray_api: str
-    inbound_tag: str
     server_env: Path
 
     def plan(self, code: str) -> Plan | None:
@@ -82,6 +81,5 @@ def load_settings() -> Settings:
         xray_bin=os.environ.get("XRAY_BIN", "/usr/local/bin/xray"),
         xray_config=Path(os.environ.get("XRAY_CONFIG", "/usr/local/etc/xray/config.json")),
         xray_api=os.environ.get("XRAY_API", "127.0.0.1:10085"),
-        inbound_tag=os.environ.get("XRAY_INBOUND_TAG", "vless-reality"),
         server_env=Path(os.environ.get("SERVER_ENV", "/etc/datrix-vless/server.env")),
     )

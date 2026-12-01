@@ -16,7 +16,7 @@ REMIND_3D, REMIND_1D, EXPIRED = 1, 2, 3
 
 class XrayLike(Protocol):
     async def sync(self, desired: dict[str, str]) -> tuple[int, int]: ...
-    def link(self, uuid: str, label: str) -> str: ...
+    def links(self, uuid: str, label: str) -> list[tuple[str, str]]: ...
     def location(self) -> str: ...
 
 
@@ -54,9 +54,9 @@ class Service:
             await self._safe_sync()
         return user, created
 
-    def link(self, user: User) -> str:
+    def links(self, user: User) -> list[tuple[str, str]]:
         label = " ".join(x for x in (self.s.brand, self.xray.location()) if x)
-        return self.xray.link(user.uuid, label)
+        return self.xray.links(user.uuid, label)
 
     async def _extend(self, user: User, days: int, **extra) -> User:
         base = max(now(), user.expires_at)

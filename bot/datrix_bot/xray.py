@@ -50,11 +50,20 @@ class XrayManager:
     def _load(self) -> dict:
         return json.loads(self.s.xray_config.read_text())
 
-    def _inbound(self, cfg: dict) -> dict:
-        for inbound in cfg.get("inbounds", []):
-            if inbound.get("tag") == self.s.inbound_tag:
-                return inbound
-        raise XrayError(f"В конфиге Xray нет inbound с тегом {self.s.inbound_tag!r}")
+    def _inbounds(self, cfg: dict) -> list[dict]:
+        """Все VLESS-входы (основной TCP и запасной XHTTP) — человек должен быть в каждом."""
+        found = [ib for ib in cfg.get("inbounds", []) if ib.get("protocol") == "vless" and ib.get("tag")]
+        if not found:
+            raise XrayError("В конфиге Xray нет VLESS-входов — запусти datrix-vless install")
+        return found
+
+    @staticmethod
+    def _client(email: str, uuid: str, inbound: dict) -> dict:
+        network = (inbound.get("streamSettings") or {}).get("network", "tcp")
+        client = {"id": uuid, "email": email}
+        if network in ("tcp", "raw"):
+            client["flow"] = FLOW  # Vision работает только поверх TCP
+        return client
 
     async def _write_validated(self, cfg: dict) -> None:
         path = self.s.xray_config
@@ -110,16 +119,14 @@ class XrayManager:
         server = f"--server={self.s.xray_api}"
         if removed:
             rc, out = await self._run(
-                self.s.xray_bin, "api", "rmu", server, f"-tag={self.s.inbound_tag}", *removed
+                self.s.xray_bin, "api", "rmu", server, f"-tag={inbound['tag']}", *removed
             )
             if rc != 0:
                 log.warning("xray api rmu: %s", out.strip())
                 return False
         if added:
             part = json.loads(json.dumps(inbound))
-            part["settings"]["clients"] = [
-                {"id": u, "email": e, "flow": FLOW} for e, u in added.items()
-            ]
+            part["settings"]["clients"] = [self._client(e, u, inbound) for e, u in added.items()]
             fd, tmp = tempfile.mkstemp(suffix=".json")
             try:
                 with os.fdopen(fd, "w") as f:
@@ -136,25 +143,35 @@ class XrayManager:
         """Приводит клиентов tg* в Xray к desired {email: uuid}. Возвращает (добавлено, удалено)."""
         async with self._lock:
             cfg = self._load()
-            inbound = self._inbound(cfg)
-            clients = inbound.setdefault("settings", {}).setdefault("clients", [])
-            current = {c["email"]: c["id"] for c in clients if is_managed(c.get("email", ""))}
-            removed = [e for e, u in current.items() if desired.get(e) != u]
-            added = {e: u for e, u in desired.items() if current.get(e) != u}
-            if not removed and not added:
+            changes: list[tuple[dict, list[str], dict[str, str]]] = []
+            for inbound in self._inbounds(cfg):
+                clients = inbound.setdefault("settings", {}).setdefault("clients", [])
+                current = {c["email"]: c["id"] for c in clients if is_managed(c.get("email", ""))}
+                removed = [e for e, u in current.items() if desired.get(e) != u]
+                added = {e: u for e, u in desired.items() if current.get(e) != u}
+                if removed or added:
+                    inbound["settings"]["clients"] = [
+                        c for c in clients if not is_managed(c.get("email", ""))
+                    ] + [self._client(e, u, inbound) for e, u in sorted(desired.items())]
+                    changes.append((inbound, removed, added))
+            if not changes:
                 return 0, 0
-            inbound["settings"]["clients"] = [
-                c for c in clients if not is_managed(c.get("email", ""))
-            ] + [{"id": u, "email": e, "flow": FLOW} for e, u in sorted(desired.items())]
             await self._write_validated(cfg)
-            if not await self._apply_live(removed, added, inbound):
+            live_ok = True
+            for inbound, removed, added in changes:
+                if live_ok:
+                    live_ok = await self._apply_live(removed, added, inbound)
+            if not live_ok:
                 log.info("API не сработал — перезапускаю Xray")
                 await self.restart()
-            log.info("Xray: +%d -%d клиентов", len(added), len(removed))
-            return len(added), len(removed)
+            n_added = len(set().union(*(a for _, _, a in changes)))
+            n_removed = len(set().union(*(r for _, r, _ in changes)))
+            log.info("Xray: +%d -%d клиентов", n_added, n_removed)
+            return n_added, n_removed
 
     # --------------------------------------------------------------- links
-    def link(self, uuid: str, label: str) -> str:
+    def links(self, uuid: str, label: str) -> list[tuple[str, str]]:
+        """[(название, ссылка)]: основная и, если включена, запасная XHTTP."""
         env = read_env_file(self.s.server_env)
         missing = [k for k in ("SERVER_ADDR", "PORT", "SNI", "PUBLIC_KEY", "SHORT_ID") if not env.get(k)]
         if missing:
@@ -162,11 +179,20 @@ class XrayManager:
         host = env["SERVER_ADDR"]
         if ":" in host:
             host = f"[{host}]"
-        return (
-            f"vless://{uuid}@{host}:{env['PORT']}?encryption=none&flow={FLOW}"
-            f"&security=reality&sni={env['SNI']}&fp=chrome&pbk={env['PUBLIC_KEY']}"
-            f"&sid={env['SHORT_ID']}&type=tcp&headerType=none#{quote(label)}"
-        )
+        reality = f"security=reality&sni={env['SNI']}&fp=chrome&pbk={env['PUBLIC_KEY']}&sid={env['SHORT_ID']}"
+        result = [(
+            "Основной",
+            f"vless://{uuid}@{host}:{env['PORT']}?encryption=none&flow={FLOW}&{reality}"
+            f"&type=tcp&headerType=none#{quote(label)}",
+        )]
+        xport, xpath = env.get("XHTTP_PORT", "0"), env.get("XHTTP_PATH", "")
+        if xport not in ("", "0") and xpath:
+            result.append((
+                "Запасной (XHTTP)",
+                f"vless://{uuid}@{host}:{xport}?encryption=none&{reality}"
+                f"&type=xhttp&path={quote(xpath, safe='')}&mode=auto#{quote(label + ' XHTTP')}",
+            ))
+        return result
 
     def location(self) -> str:
         return read_env_file(self.s.server_env).get("LOCATION", "")

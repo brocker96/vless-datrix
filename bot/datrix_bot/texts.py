@@ -55,13 +55,15 @@ def welcome(user: User, s: Settings) -> str:
     return text
 
 
-def my_vpn(user: User, link: str, s: Settings) -> str:
-    return (
-        f"{status(user, s)}\n\n"
-        "🔑 <b>Твой ключ</b> (нажми, чтобы скопировать):\n"
-        f"<code>{escape(link)}</code>\n\n"
-        "Вставь его в приложение или отсканируй QR-код. Как подключить — кнопка ниже 👇"
-    )
+def my_vpn(user: User, links: list[tuple[str, str]], s: Settings) -> str:
+    parts = [status(user, s), ""]
+    for i, (title, link) in enumerate(links):
+        icon = "🔑" if i == 0 else "🛟"
+        parts.append(f"{icon} <b>{escape(title)}</b> (нажми, чтобы скопировать):\n<code>{escape(link)}</code>\n")
+    if len(links) > 1:
+        parts.append("Добавь в приложение <b>оба</b> ключа. Если основной грузит и зависает — переключись на запасной.")
+    parts.append("Как подключить — кнопка ниже 👇")
+    return "\n".join(parts)
 
 
 NO_ACCESS = "У тебя пока нет активной подписки 🙁\nОформи её — и ключ сразу появится здесь."

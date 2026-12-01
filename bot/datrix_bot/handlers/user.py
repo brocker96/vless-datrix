@@ -69,7 +69,7 @@ async def trial(cb: CallbackQuery, service: Service, settings: Settings) -> None
 
 async def _send_vpn(message: Message, user: User, service: Service, settings: Settings) -> None:
     await message.answer(
-        texts.my_vpn(user, service.link(user), settings),
+        texts.my_vpn(user, service.links(user), settings),
         reply_markup=kb.vpn_menu(user),
     )
 
@@ -86,7 +86,7 @@ async def vpn(event: CallbackQuery | Message, service: Service, settings: Settin
     elif not user.is_active():
         await message.answer(texts.NO_ACCESS, reply_markup=kb.buy_button())
     elif isinstance(event, CallbackQuery):
-        await _edit(event, texts.my_vpn(user, service.link(user), settings), kb.vpn_menu(user))
+        await _edit(event, texts.my_vpn(user, service.links(user), settings), kb.vpn_menu(user))
     else:
         await _send_vpn(message, user, service, settings)
 
@@ -97,13 +97,14 @@ async def qr(cb: CallbackQuery, service: Service, settings: Settings) -> None:
     if not user.is_active():
         await cb.answer(texts.NO_ACCESS, show_alert=True)
         return
-    buf = io.BytesIO()
-    segno.make(service.link(user), error="m").save(buf, kind="png", scale=8, border=2)
-    await cb.message.answer_photo(
-        BufferedInputFile(buf.getvalue(), "vpn-qr.png"),
-        caption="Отсканируй в приложении: «+» → «Сканировать QR» 📷",
-    )
     await cb.answer()
+    for title, link in service.links(user):
+        buf = io.BytesIO()
+        segno.make(link, error="m").save(buf, kind="png", scale=8, border=2)
+        await cb.message.answer_photo(
+            BufferedInputFile(buf.getvalue(), "vpn-qr.png"),
+            caption=f"<b>{title}</b>\nОтсканируй в приложении: «+» → «Сканировать QR» 📷",
+        )
 
 
 @router.callback_query(F.data == "howto")

@@ -20,7 +20,7 @@ def make_settings(tmp: Path, **kw) -> Settings:
         bot_token="x", admin_ids=frozenset({1}), brand="Datrix", support="", timezone="UTC",
         db_path=tmp / "bot.db", trial_days=3, plans=(MONTH, YEAR),
         xray_bin="xray", xray_config=tmp / "config.json", xray_api="127.0.0.1:10085",
-        inbound_tag="vless-reality", server_env=tmp / "server.env",
+        server_env=tmp / "server.env",
     )
     return replace(base, **kw)
 
@@ -36,8 +36,8 @@ class FakeXray:
         self.desired = dict(desired)
         return len(desired), 0
 
-    def link(self, uuid, label):
-        return f"vless://{uuid}#{label}"
+    def links(self, uuid, label):
+        return [("Основной", f"vless://{uuid}#{label}")]
 
     def location(self):
         return "WAW-1"
@@ -233,7 +233,37 @@ def test_link_from_server_env(tmp_path):
         "PORT='443'\nSNI='www.microsoft.com'\nSERVER_ADDR='51.75.59.186'\n"
         "LOCATION='WAW-1'\nPUBLIC_KEY='pub'\nSHORT_ID='abcd'\nPRIVATE_KEY='secret'\n")
     assert read_env_file(s.server_env)["LOCATION"] == "WAW-1"
-    link = XrayManager(s).link("uuid-1", "Datrix WAW-1")
+    links = XrayManager(s).links("uuid-1", "Datrix WAW-1")
+    assert len(links) == 1  # без XHTTP в server.env — только основной
+    link = links[0][1]
     assert link.startswith("vless://uuid-1@51.75.59.186:443?")
     assert "pbk=pub&sid=abcd" in link and link.endswith("#Datrix%20WAW-1")
     assert "secret" not in link
+    with s.server_env.open("a") as f:
+        f.write("XHTTP_PORT='8443'\nXHTTP_PATH='/abc'\n")
+    title, xlink = XrayManager(s).links("uuid-1", "Datrix WAW-1")[1]
+    assert "XHTTP" in title
+    assert xlink.startswith("vless://uuid-1@51.75.59.186:8443?") and "type=xhttp&path=%2Fabc&mode=auto" in xlink
+    assert "flow=" not in xlink
+
+
+def test_xray_sync_both_inbounds(tmp_path):
+    s = make_settings(tmp_path)
+    cfg = json.loads(json.dumps(BASE_CONFIG))
+    cfg["inbounds"].append({
+        "tag": "vless-xhttp", "port": 8443, "protocol": "vless",
+        "settings": {"clients": [{"id": "keep-me", "email": "main"}], "decryption": "none"},
+        "streamSettings": {"network": "xhttp", "security": "reality"},
+    })
+    s.xray_config.write_text(json.dumps(cfg))
+    x = RecordingXray(s)
+    assert run(x.sync({"tg1": "u1"})) == (1, 0)
+    tcp, xh = json.loads(s.xray_config.read_text())["inbounds"]
+    assert {"id": "u1", "email": "tg1", "flow": "xtls-rprx-vision"} in tcp["settings"]["clients"]
+    assert {"id": "u1", "email": "tg1"} in xh["settings"]["clients"]  # без flow
+    assert [c["email"] for c in xh["settings"]["clients"]] == ["main", "tg1"]
+    assert sum(c[:3] == ("xray", "api", "adu") for c in x.calls) == 2
+    x.calls.clear()
+    assert run(x.sync({})) == (0, 1)
+    tags = sorted(c[4] for c in x.calls if c[:3] == ("xray", "api", "rmu"))
+    assert tags == ["-tag=vless-reality", "-tag=vless-xhttp"]
