@@ -106,7 +106,7 @@ install_xray() {
   bash "$tmp" install >/dev/null
   rm -f "$tmp"
   [[ -x "$XRAY_BIN" ]] || die "Xray не установился"
-  info "Xray: $("$XRAY_BIN" version | head -n1)"
+  info "Xray: $("$XRAY_BIN" version 2>/dev/null | sed -n 1p)"
 }
 
 gen_keys() {
@@ -132,7 +132,7 @@ detect_ip() {
 
 check_port_free() {
   if ss -ltnH "sport = :$PORT" 2>/dev/null | grep -q .; then
-    local who; who=$(ss -ltnpH "sport = :$PORT" | grep -o 'users:(("[^"]*' | head -n1 | cut -d'"' -f2)
+    local who; who=$(ss -ltnpH "sport = :$PORT" | sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sed -n 1p)
     [[ "$who" == "xray" ]] && return 0
     die "Порт $PORT занят ($who). Освободи его или поставь другой: --port 8443"
   fi
@@ -192,7 +192,8 @@ current_clients() {
 
 apply_config() {
   local new="$1" tmp
-  tmp=$(mktemp)
+  # Xray определяет формат по расширению — без .json он падает с "Failed to get format"
+  tmp=$(mktemp --suffix=.json)
   printf '%s\n' "$new" >"$tmp"
   if ! "$XRAY_BIN" run -test -config "$tmp" >/dev/null 2>&1; then
     "$XRAY_BIN" run -test -config "$tmp" || true
@@ -361,9 +362,9 @@ cmd_show() {
 
 cmd_status() {
   load_state
-  systemctl --no-pager status xray | head -n 5 || true
+  systemctl --no-pager status xray 2>&1 | sed -n 1,5p || true
   echo
-  echo "Слушает: $(ss -ltnH "sport = :$PORT" | awk '{print $4}' | head -n1)"
+  echo "Слушает: $(ss -ltnH "sport = :$PORT" | awk 'NR==1 {print $4}')"
   echo "BBR: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
   echo "Последние логи:"; journalctl -u xray -n 10 --no-pager 2>/dev/null || true
 }
